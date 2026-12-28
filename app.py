@@ -213,3 +213,15 @@ k6.metric("10% MO", f"{metrics['mo_10']:,.2f}")
 if not matched_row.empty:
     st.caption("Matched Inventory Row:")
     st.dataframe(matched_row, use_container_width=True)
+rename_map = {
+    "stone id": "cert",
+    "certificate": "cert",
+    "cert_no": "cert",
+    "color": "col",
+    "rap": "rap_price",
+    "old rate": "price",
+    "amount": "price",
+    "cut": "cut",
+    "pol": "pol",
+    "sym": "sym",
+}
