@@ -1,241 +1,215 @@
-import pandas as pd
-import streamlit as st
-
-st.set_page_config(page_title="DIAMOND MO MATCHER", layout="wide")
-st.title("DIAMOND MO MATCHER")
-st.caption("Cert, Shape, Carat, Col, Clarity નાખીને TOTAL STONE, FAST STONE અને 2% / 5% / 10% MO જુઓ.")
-
-uploaded = st.file_uploader("Inventory CSV upload કરો (columns: cert, shape, carat, col, clarity)", type=["csv"])
-
-c1, c2, c3, c4, c5 = st.columns(5)
-cert_in = c1.text_input("Cert").strip()
-shape_in = c2.text_input("Shape").strip()
-carat_in = c3.text_input("Carat").strip()
-col_in = c4.text_input("Col").strip()
-clarity_in = c5.text_input("Clarity").strip()
-
-if st.button("SEARCH MO", type="primary"):
-    if uploaded is None:
-        st.error("પહેલા inventory CSV file upload કરો.")
-        st.stop()
-
-    df = pd.read_csv(uploaded, dtype=str).fillna("")
-    df.columns = [c.strip().lower() for c in df.columns]
-    df["carat_num"] = pd.to_numeric(df["carat"], errors="coerce")
-
-    mask = pd.Series(True, index=df.index)
-    if cert_in:
-        mask &= df["cert"].str.strip().str.lower().eq(cert_in.lower())
-    if shape_in:
-        mask &= df["shape"].str.strip().str.lower().eq(shape_in.lower())
-    if col_in:
-        mask &= df["col"].str.strip().str.upper().eq(col_in.upper())
-    if clarity_in:
-        mask &= df["clarity"].str.strip().str.upper().eq(clarity_in.upper())
-
-    matched = df[mask].copy()
-    total_stone = len(matched)
-    fast_stone = matched.iloc[0]["cert"] if total_stone > 0 else "N/A"
-
-    mo_2 = mo_5 = mo_10 = 0
-    try:
-        target_ct = float(carat_in)
-        valid_ct = matched["carat_num"].dropna()
-        mo_2 = int((valid_ct.sub(target_ct).abs() <= target_ct * 0.02).sum())
-        mo_5 = int((valid_ct.sub(target_ct).abs() <= target_ct * 0.05).sum())
-        mo_10 = int((valid_ct.sub(target_ct).abs() <= target_ct * 0.10).sum())
-    except ValueError:
-        st.info("Carat numeric ન હોવાથી 2%/5%/10% MO count 0 બતાવ્યો છે.")
-
-    st.subheader("Summary")
-    st.table([{
-        "TOTAL STONE": total_stone,
-        "FAST STONE": fast_stone,
-        "2% MO": mo_2,
-        "5% MO": mo_5,
-        "10% MO": mo_10,
-    }])
-
-    if total_stone > 0:
-        st.subheader("Matched Stones")
-        show_cols = [c for c in ["cert", "shape", "carat", "col", "clarity"] if c in matched.columns]
-        st.dataframe(matched[show_cols], use_container_width=True)
+import numpy as np
 import pandas as pd
 import streamlit as st
 
 st.set_page_config(page_title="AUTO PRICING & MO MATCHER", layout="wide")
+
 st.title("AUTO PRICING & MO MATCHER")
 st.caption("Inventory CSV upload કરો, Cert/4C નાખો અને Auto Price + TOTAL/FAST STONE + 2%/5%/10% MO જુઓ.")
 
-uploaded = st.file_uploader(
-    "Inventory CSV upload કરો (columns: cert, shape, carat, col, clarity; optional: rap_price / price)",
-    type=["csv"],
-)
+# -----------------------------
+# Helper functions
+# -----------------------------
+EXPECTED_COLS = ["cert", "shape", "carat", "col", "clarity", "rap_price", "price"]
+
+
+def normalize_df(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df.columns = [str(c).strip().lower() for c in df.columns]
+
+    # Common aliases
+    rename_map = {
+        "certificate": "cert",
+        "cert_no": "cert",
+        "color": "col",
+        "rap": "rap_price",
+        "amount": "price",
+    }
+    df.rename(columns=rename_map, inplace=True)
+
+    for col in ["cert", "shape", "col", "clarity"]:
+        if col in df.columns:
+            df[col] = df[col].astype(str).str.strip().str.upper()
+        else:
+            df[col] = ""
+
+    for col in ["carat", "rap_price", "price"]:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+        else:
+            df[col] = np.nan
+
+    # Fallback base price if price is missing and rap_price exists
+    if "base_price" not in df.columns:
+        df["base_price"] = df["price"].fillna(df["rap_price"])
+    return df
+
+
+def compute_mo_table(base_price: float, markup_pct: float, fast_rule: str) -> dict:
+    if pd.isna(base_price) or base_price <= 0:
+        return {
+            "auto_price": 0.0,
+            "total": 0.0,
+            "fast_stone": 0.0,
+            "mo_2": 0.0,
+            "mo_5": 0.0,
+            "mo_10": 0.0,
+        }
+
+    auto_price = base_price * (1.0 + markup_pct / 100.0)
+
+    if fast_rule == "First Match":
+        fast_stone = auto_price * 0.98
+    elif fast_rule == "Aggressive (-5%)":
+        fast_stone = auto_price * 0.95
+    else:
+        fast_stone = auto_price
+
+    total = auto_price + fast_stone
+
+    return {
+        "auto_price": round(auto_price, 2),
+        "total": round(total, 2),
+        "fast_stone": round(fast_stone, 2),
+        "mo_2": round(auto_price * 0.98, 2),
+        "mo_5": round(auto_price * 0.95, 2),
+        "mo_10": round(auto_price * 0.90, 2),
+    }
+
+
+# -----------------------------
+# 1. MO Search Section (Unique keys)
+# -----------------------------
+st.subheader("MO Search")
+m1, m2, m3, m4, m5 = st.columns(5)
+mo_cert = m1.text_input("Cert", key="mo_search_cert").strip().upper()
+mo_shape = m2.text_input("Shape", key="mo_search_shape").strip().upper()
+mo_carat = m3.text_input("Carat", key="mo_search_carat").strip()
+mo_col = m4.text_input("Col", key="mo_search_col").strip().upper()
+mo_clarity = m5.text_input("Clarity", key="mo_search_clarity").strip().upper()
+
+search_clicked = st.button("SEARCH MO", key="btn_search_mo", type="primary")
+
+# -----------------------------
+# 2. Inventory CSV Upload
+# -----------------------------
+st.markdown("### Inventory CSV upload કરો (columns: cert, shape, carat, col, clarity; optional: rap_price / price)")
+uploaded_file = st.file_uploader("Upload", type=["csv"], key="inventory_csv_uploader")
 
 p1, p2 = st.columns(2)
-markup_pct = p1.number_input("Auto Pricing Markup / Discount (%)", value=0.0, step=0.5)
-fast_sort_col = p2.selectbox("FAST STONE Rule", ["First Match", "Lowest Price"])
-
-c1, c2, c3, c4, c5 = st.columns(5)
-cert_in = c1.text_input("Cert").strip()
-shape_in = c2.text_input("Shape").strip()
-carat_in = c3.text_input("Carat").strip()
-col_in = c4.text_input("Col").strip()
-clarity_in = c5.text_input("Clarity").strip()
-
-if st.button("CALCULATE NOW", type="primary"):
-    if uploaded is None:
-        st.error("પહેલા inventory CSV file upload કરો.")
-        st.stop()
-
-    df = pd.read_csv(uploaded, dtype=str).fillna("")
-    df.columns = [c.strip().lower() for c in df.columns]
-    df["carat_num"] = pd.to_numeric(df["carat"], errors="coerce")
-
-    price_col = "price" if "price" in df.columns else ("rap_price" if "rap_price" in df.columns else None)
-    if price_col:
-        df["base_price_num"] = pd.to_numeric(df[price_col], errors="coerce")
-        df["auto_price"] = (df["base_price_num"] * (1 + markup_pct / 100.0)).round(2)
-    else:
-        df["auto_price"] = None
-
-    mask = pd.Series(True, index=df.index)
-    if cert_in:
-        mask &= df["cert"].str.strip().str.lower().eq(cert_in.lower())
-    if shape_in:
-        mask &= df["shape"].str.strip().str.lower().eq(shape_in.lower())
-    if col_in:
-        mask &= df["col"].str.strip().str.upper().eq(col_in.upper())
-    if clarity_in:
-        mask &= df["clarity"].str.strip().str.upper().eq(clarity_in.upper())
-
-    matched = df[mask].copy()
-    if fast_sort_col == "Lowest Price" and "auto_price" in matched.columns and matched["auto_price"].notna().any():
-        matched = matched.sort_values(by="auto_price", ascending=True, na_position="last")
-
-    total_stone = len(matched)
-    fast_stone = matched.iloc[0]["cert"] if total_stone > 0 else "N/A"
-    fast_auto_price = matched.iloc[0]["auto_price"] if (total_stone > 0 and price_col) else "N/A"
-
-    mo_2 = mo_5 = mo_10 = 0
-    try:
-        target_ct = float(carat_in)
-        valid_ct = matched["carat_num"].dropna()
-        mo_2 = int((valid_ct.sub(target_ct).abs() <= target_ct * 0.02).sum())
-        mo_5 = int((valid_ct.sub(target_ct).abs() <= target_ct * 0.05).sum())
-        mo_10 = int((valid_ct.sub(target_ct).abs() <= target_ct * 0.10).sum())
-    except ValueError:
-        st.info("Carat numeric ન હોવાથી 2%/5%/10% MO count 0 બતાવ્યો છે.")
-
-    st.subheader("Summary")
-    st.table([{
-        "TOTAL STONE": total_stone,
-        "FAST STONE": fast_stone,
-        "FAST AUTO PRICE": fast_auto_price,
-        "2% MO": mo_2,
-        "5% MO": mo_5,
-        "10% MO": mo_10,
-    }])
-
-    if total_stone > 0:
-        st.subheader("Matched Stones")
-        show_cols = [c for c in ["cert", "shape", "carat", "col", "clarity", price_col, "auto_price"] if c and c in matched.columns]
-        st.dataframe(matched[show_cols], use_container_width=True)
-import io
-import pandas as pd
-import streamlit as st
-
-st.set_page_config(page_title="AUTO PRICING & MO MATCHER", layout="wide")
-st.title("AUTO PRICING & MO MATCHER")
-
-uploaded = st.file_uploader(
-    "Inventory CSV / Excel upload કરો (columns: cert, shape, carat, col, clarity; optional: price)",
-    type=["csv", "xlsx"],
+markup_pct = p1.number_input(
+    "Auto Pricing Markup / Discount (%)",
+    min_value=-90.0,
+    max_value=500.0,
+    value=0.0,
+    step=0.5,
+    key="auto_pricing_markup_pct",
+)
+fast_rule = p2.selectbox(
+    "FAST STONE Rule",
+    options=["First Match", "Aggressive (-5%)", "No Discount"],
+    index=0,
+    key="fast_stone_rule_select",
 )
 
-p1, p2 = st.columns(2)
-markup_pct = p1.number_input("Auto Pricing Markup / Discount (%)", value=0.0, step=0.5)
-fast_sort_col = p2.selectbox("FAST STONE Rule", ["First Match", "Lowest Price"])
-
+# -----------------------------
+# 3. Direct Cert / 4C Input (Line 80 equivalent, unique keys)
+# -----------------------------
+st.markdown("### Direct Cert / 4C Lookup")
 c1, c2, c3, c4, c5 = st.columns(5)
-cert_in = c1.text_input("Cert").strip()
-shape_in = c2.text_input("Shape").strip()
-carat_in = c3.text_input("Carat").strip()
-col_in = c4.text_input("Col").strip()
-clarity_in = c5.text_input("Clarity").strip()
+cert_in = c1.text_input("Cert", key="auto_cert_in").strip().upper()
+shape_in = c2.text_input("Shape", key="auto_shape_in").strip().upper()
+carat_in = c3.text_input("Carat", key="auto_carat_in").strip()
+col_in = c4.text_input("Col", key="auto_col_in").strip().upper()
+clarity_in = c5.text_input("Clarity", key="auto_clarity_in").strip().upper()
 
-if st.button("CALCULATE NOW", type="primary"):
-    if uploaded is None:
-        st.error("પહેલા CSV અથવા Excel file upload કરો.")
-        st.stop()
+manual_base_price = st.number_input(
+    "Manual Base Price (જો CSV માં match ન મળે તો)",
+    min_value=0.0,
+    value=0.0,
+    step=10.0,
+    key="manual_base_price_in",
+)
 
-    if uploaded.name.lower().endswith(".xlsx"):
-        df = pd.read_excel(uploaded, dtype=str).fillna("")
-    else:
-        df = pd.read_csv(uploaded, dtype=str).fillna("")
-
-    df.columns = [c.strip().lower() for c in df.columns]
-    df["carat_num"] = pd.to_numeric(df["carat"], errors="coerce")
-
-    price_col = "price" if "price" in df.columns else ("rap_price" if "rap_price" in df.columns else None)
-    if price_col:
-        df["base_price_num"] = pd.to_numeric(df[price_col], errors="coerce")
-        df["auto_price"] = (df["base_price_num"] * (1 + markup_pct / 100.0)).round(2)
-    else:
-        df["auto_price"] = None
-
-    mask = pd.Series(True, index=df.index)
-    if cert_in:
-        mask &= df["cert"].str.strip().str.lower().eq(cert_in.lower())
-    if shape_in:
-        mask &= df["shape"].str.strip().str.lower().eq(shape_in.lower())
-    if col_in:
-        mask &= df["col"].str.strip().str.upper().eq(col_in.upper())
-    if clarity_in:
-        mask &= df["clarity"].str.strip().str.upper().eq(clarity_in.upper())
-
-    matched = df[mask].copy()
-    if fast_sort_col == "Lowest Price" and "auto_price" in matched.columns and matched["auto_price"].notna().any():
-        matched = matched.sort_values(by="auto_price", ascending=True, na_position="last")
-
-    total_stone = len(matched)
-    fast_stone = matched.iloc[0]["cert"] if total_stone > 0 else "N/A"
-    fast_auto_price = matched.iloc[0]["auto_price"] if (total_stone > 0 and price_col) else "N/A"
-
-    mo_2 = mo_5 = mo_10 = 0
+# -----------------------------
+# 4. Data Processing & Matching
+# -----------------------------
+df = pd.DataFrame(columns=EXPECTED_COLS + ["base_price"])
+if uploaded_file is not None:
     try:
-        target_ct = float(carat_in)
-        valid_ct = matched["carat_num"].dropna()
-        mo_2 = int((valid_ct.sub(target_ct).abs() <= target_ct * 0.02).sum())
-        mo_5 = int((valid_ct.sub(target_ct).abs() <= target_ct * 0.05).sum())
-        mo_10 = int((valid_ct.sub(target_ct).abs() <= target_ct * 0.10).sum())
-    except ValueError:
-        st.info("Carat numeric ન હોવાથી 2%/5%/10% MO count 0 બતાવ્યો છે.")
+        raw_df = pd.read_csv(uploaded_file)
+        df = normalize_df(raw_df)
+        st.success(f"CSV loaded: {len(df)} rows")
+    except Exception as e:
+        st.error(f"CSV વાંચવામાં ભૂલ આવી: {e}")
 
-    summary_df = pd.DataFrame([{
-        "TOTAL STONE": total_stone,
-        "FAST STONE": fast_stone,
-        "FAST AUTO PRICE": fast_auto_price,
-        "2% MO": mo_2,
-        "5% MO": mo_5,
-        "10% MO": mo_10,
-    }])
+# Filter for MO Search button
+if search_clicked:
+    if df.empty:
+        st.warning("પહેલા Inventory CSV upload કરો.")
+    else:
+        mask = pd.Series(True, index=df.index)
+        if mo_cert:
+            mask &= df["cert"].str.contains(mo_cert, na=False)
+        if mo_shape:
+            mask &= df["shape"] == mo_shape
+        if mo_col:
+            mask &= df["col"] == mo_col
+        if mo_clarity:
+            mask &= df["clarity"] == mo_clarity
+        if mo_carat:
+            try:
+                target_carat = float(mo_carat)
+                mask &= np.isclose(df["carat"], target_carat, atol=0.02)
+            except ValueError:
+                st.warning("Carat માટે valid number નાખો (દા.ત. 0.50).")
 
-    st.subheader("Summary")
-    st.table(summary_df)
+        matches = df[mask].copy()
+        st.subheader(f"MO Search Results ({len(matches)})")
+        if matches.empty:
+            st.info("કોઈ match મળ્યું નથી.")
+        else:
+            calc_rows = matches["base_price"].apply(
+                lambda x: pd.Series(compute_mo_table(x, markup_pct, fast_rule))
+            )
+            result_df = pd.concat([matches.reset_index(drop=True), calc_rows.reset_index(drop=True)], axis=1)
+            st.dataframe(result_df, use_container_width=True)
 
-    if total_stone > 0:
-        show_cols = [c for c in ["cert", "shape", "carat", "col", "clarity", price_col, "auto_price"] if c and c in matched.columns]
-        st.subheader("Matched Stones")
-        st.dataframe(matched[show_cols], use_container_width=True)
+# Direct Cert / 4C Auto Price calculation
+selected_price = manual_base_price
+matched_row = pd.DataFrame()
 
-        buf = io.BytesIO()
-        with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-            summary_df.to_excel(writer, sheet_name="Summary", index=False)
-            matched[show_cols].to_excel(writer, sheet_name="Matched", index=False)
-        st.download_button(
-            "Download Excel Result (.xlsx)",
-            data=buf.getvalue(),
-            file_name="diamond_mo_result.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
+if not df.empty and (cert_in or shape_in or col_in or clarity_in or carat_in):
+    m = pd.Series(True, index=df.index)
+    if cert_in:
+        m &= df["cert"] == cert_in
+    if shape_in:
+        m &= df["shape"] == shape_in
+    if col_in:
+        m &= df["col"] == col_in
+    if clarity_in:
+        m &= df["clarity"] == clarity_in
+    if carat_in:
+        try:
+            m &= np.isclose(df["carat"], float(carat_in), atol=0.02)
+        except ValueError:
+            pass
+
+    matched_row = df[m]
+    if not matched_row.empty and pd.notna(matched_row.iloc[0]["base_price"]):
+        selected_price = float(matched_row.iloc[0]["base_price"])
+
+metrics = compute_mo_table(selected_price, markup_pct, fast_rule)
+
+st.subheader("Auto Price & MO Summary")
+k1, k2, k3, k4, k5, k6 = st.columns(6)
+k1.metric("Auto Price", f"{metrics['auto_price']:,.2f}")
+k2.metric("TOTAL", f"{metrics['total']:,.2f}")
+k3.metric("FAST STONE", f"{metrics['fast_stone']:,.2f}")
+k4.metric("2% MO", f"{metrics['mo_2']:,.2f}")
+k5.metric("5% MO", f"{metrics['mo_5']:,.2f}")
+k6.metric("10% MO", f"{metrics['mo_10']:,.2f}")
+
+if not matched_row.empty:
+    st.caption("Matched Inventory Row:")
+    st.dataframe(matched_row, use_container_width=True)
