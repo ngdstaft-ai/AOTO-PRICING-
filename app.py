@@ -225,3 +225,45 @@ rename_map = {
     "pol": "pol",
     "sym": "sym",
 }
+import pandas as pd
+import streamlit as st
+
+def normalize_vdb_df(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df.columns = [str(c).strip().lower() for c in df.columns]
+
+    rename_map = {
+        "stock id": "stone_id",
+        "vdb id": "stone_id",
+        "pan no": "pan",
+        "pan number": "pan",
+        "vendor pan": "pan",
+        "price/ct": "rap_price",
+        "rap": "rap_price",
+        "rap price": "rap_price",
+        "old rate": "old_rate",
+        "ct. from": "ct_from",
+        "final adjusted result": "final_adjusted_result",
+        "top ppc": "top_ppc",
+    }
+    df = df.rename(columns={k: v for k, v in rename_map.items() if k in df.columns})
+
+    for col in ["pan", "rap_price", "old_rate", "final_adjusted_result", "top_ppc"]:
+        if col not in df.columns:
+            df[col] = None
+
+    # જો rap_price ખાલી હોય તો old_rate અથવા final_adjusted_result પરથી fallback
+    df["rap_price"] = pd.to_numeric(df["rap_price"], errors="coerce")
+    df["old_rate"] = pd.to_numeric(df["old_rate"], errors="coerce")
+    df["final_adjusted_result"] = pd.to_numeric(df["final_adjusted_result"], errors="coerce")
+    df["rap_price"] = df["rap_price"].fillna(df["old_rate"]).fillna(df["final_adjusted_result"])
+
+    df["pan"] = df["pan"].fillna("").astype(str).replace({"None": "", "nan": ""})
+    return df
+
+# Sidebar / Main માં VDB Export (CSV/XLSX) અપલોડ કરવા માટે:
+vdb_file = st.file_uploader("Upload VDB Export (CSV / XLSX)", type=["csv", "xlsx"], key="vdb_upload")
+if vdb_file is not None:
+    vdb_df = pd.read_csv(vdb_file) if vdb_file.name.endswith(".csv") else pd.read_excel(vdb_file)
+    vdb_df = normalize_vdb_df(vdb_df)
+    st.session_state["vdb_df"] = vdb_df
